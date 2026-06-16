@@ -1,0 +1,1499 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Minimalist Camera Process</title>
+  <link rel="preconnect" href="https://base44.app" crossorigin>
+  <style>
+
+
+
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: transparent;
+      overflow: hidden;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    .tool-canvas-area {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+      overflow: hidden;
+    }
+    canvas { display: block; background: transparent; }
+
+  </style>
+</head>
+<body>
+  <div class="tool-canvas-area">
+    <canvas id="canvas"></canvas>
+  </div>
+
+  <script>
+
+    // Mobile perf: cap devicePixelRatio so canvases allocate fewer pixels.
+    (function() {
+      var _isMobile = window.innerWidth <= 768;
+      if (_isMobile) {
+        var _nativeDPR = window.devicePixelRatio || 1;
+        var _cappedDPR = Math.min(1.5, _nativeDPR);
+        Object.defineProperty(window, 'devicePixelRatio', { get: function() { return _cappedDPR; } });
+      }
+    })();
+
+    window.CanvasRuntimeAPI = (function() {
+      var _exportMode = 'auto';
+      var _exportWidth = 0;
+      var _exportHeight = 0;
+      var _bgState = { mode: 'none', color: '#ffffff', imageEl: null, imageDataURL: null, fit: 'cover' };
+      var _cameraBridgeEnabled = false;
+      var _cameraRequestSeq = 0;
+      var _cameraSessions = {};
+      var _cameraFrameListeners = [];
+      var _cameraStopNotified = {};
+      var _micBridgeEnabled = false;
+      var _micRequestSeq = 0;
+      var _micSessions = {};
+      var _micChunkListeners = [];
+      var _micStopNotified = {};
+
+      var _canvas = document.getElementById('canvas');
+      var _area = _canvas ? _canvas.parentElement : document.querySelector('.tool-canvas-area');
+      var _resizeRAF = null;
+
+      function _detectCanvas() {
+        var r = window.renderer || window.threeRenderer;
+        if (r && r.domElement) {
+          _canvas = r.domElement;
+          _area = _canvas.parentElement;
+          return;
+        }
+        var area = document.querySelector('.tool-canvas-area');
+        if (area) {
+          var canvases = area.querySelectorAll('canvas');
+          var visible = [];
+          for (var j = 0; j < canvases.length; j++) {
+            if (canvases[j].style.display !== 'none') visible.push(canvases[j]);
+          }
+          if (visible.length >= 1) {
+            var largest = visible[0];
+            for (var i = 1; i < visible.length; i++) {
+              if (visible[i].width * visible[i].height > largest.width * largest.height) {
+                largest = visible[i];
+              }
+            }
+            _canvas = largest;
+            _area = _canvas.parentElement;
+          }
+        }
+      }
+
+      function _cameraFallbackConstraints(constraints) {
+        return constraints || { audio: false, video: true };
+      }
+
+      function _makeCameraRequestId() {
+        _cameraRequestSeq += 1;
+        return 'camera-' + Date.now() + '-' + _cameraRequestSeq;
+      }
+
+      function _makeCameraCanvas(width, height) {
+        var canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(width || 1));
+        canvas.height = Math.max(1, Math.round(height || 1));
+        canvas.style.display = 'none';
+        canvas.setAttribute('aria-hidden', 'true');
+        document.body.appendChild(canvas);
+        return canvas;
+      }
+
+      function _emitCameraFrame(session, payload) {
+        var detail = {
+          requestId: payload.requestId,
+          width: session.canvas.width,
+          height: session.canvas.height,
+          timestamp: payload.timestamp || Date.now(),
+          canvas: session.canvas,
+          imageData: payload.imageData || null,
+          stream: session.stream
+        };
+        for (var i = 0; i < _cameraFrameListeners.length; i++) {
+          try {
+            _cameraFrameListeners[i](detail);
+          } catch (err) {
+            setTimeout(function() { throw err; }, 0);
+          }
+        }
+        if (typeof CustomEvent !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('clay:camera-frame', { detail: detail }));
+        }
+      }
+
+      function _wrapCameraStream(stream, requestId) {
+        if (!stream) return stream;
+        try {
+          Object.defineProperty(stream, '__clayCameraRequestId', {
+            value: requestId,
+            configurable: true
+          });
+        } catch (err) {}
+        return stream;
+      }
+
+      function _captureNativeCameraFrame(session, timestamp) {
+        if (!session.video || session.video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {
+          return;
+        }
+        var width = Math.max(1, session.video.videoWidth || session.canvas.width || 1);
+        var height = Math.max(1, session.video.videoHeight || session.canvas.height || 1);
+        if (session.canvas.width !== width) session.canvas.width = width;
+        if (session.canvas.height !== height) session.canvas.height = height;
+        if (!session.ctx) return;
+        session.ctx.drawImage(session.video, 0, 0, width, height);
+        _emitCameraFrame(session, {
+          imageData: session.ctx.getImageData(0, 0, width, height),
+          requestId: session.requestId,
+          timestamp: timestamp,
+          width: width,
+          height: height
+        });
+      }
+
+      function _scheduleNativeCameraFrame(session) {
+        if (!session || session.stopped) return;
+        if (session.video && session.video.requestVideoFrameCallback) {
+          session.videoFrameRequestId = session.video.requestVideoFrameCallback(function(now) {
+            _captureNativeCameraFrame(session, now || performance.now());
+            _scheduleNativeCameraFrame(session);
+          });
+          return;
+        }
+        session.animationFrameId = requestAnimationFrame(function(now) {
+          _captureNativeCameraFrame(session, now);
+          _scheduleNativeCameraFrame(session);
+        });
+      }
+
+      function _watchNativeCameraStream(stream, requestId) {
+        var canvas = _makeCameraCanvas(1, 1);
+        var video = document.createElement('video');
+        video.autoplay = true;
+        video.muted = true;
+        video.playsInline = true;
+        video.srcObject = stream;
+
+        var session = {
+          animationFrameId: null,
+          canvas: canvas,
+          ctx: canvas.getContext('2d', { willReadFrequently: true }),
+          requestId: requestId,
+          stopped: false,
+          stream: stream,
+          video: video,
+          videoFrameRequestId: null
+        };
+        _cameraSessions[requestId] = session;
+        video.play().then(function() {
+          _scheduleNativeCameraFrame(session);
+        }).catch(function() {});
+      }
+
+      function requestCamera(constraints) {
+        if (
+          typeof navigator === 'undefined' ||
+          !navigator.mediaDevices ||
+          typeof navigator.mediaDevices.getUserMedia !== 'function'
+        ) {
+          return Promise.reject(new Error('Camera is not available in this browser.'));
+        }
+        var requestId = _makeCameraRequestId();
+        delete _cameraStopNotified[requestId];
+        return navigator.mediaDevices.getUserMedia(_cameraFallbackConstraints(constraints))
+          .then(function(stream) {
+            _wrapCameraStream(stream, requestId);
+            _watchNativeCameraStream(stream, requestId);
+            return stream;
+          });
+      }
+
+      function stopCamera(stream) {
+        var requestId = typeof stream === 'string'
+          ? stream
+          : stream && stream.__clayCameraRequestId
+          ? stream.__clayCameraRequestId
+          : null;
+        var session = requestId ? _cameraSessions[requestId] : null;
+        if (requestId) delete _cameraSessions[requestId];
+        if (session) {
+          session.stopped = true;
+          if (typeof session.videoFrameRequestId === 'number' && session.video) {
+            session.video.cancelVideoFrameCallback && session.video.cancelVideoFrameCallback(session.videoFrameRequestId);
+          }
+          if (typeof session.animationFrameId === 'number') {
+            cancelAnimationFrame(session.animationFrameId);
+          }
+          if (session.video) {
+            session.video.pause();
+            session.video.srcObject = null;
+          }
+          if (session.canvas && session.canvas.remove) session.canvas.remove();
+          stream = session.stream;
+        }
+        if (stream && stream.getTracks) {
+          var tracks = stream.getTracks();
+          for (var i = 0; i < tracks.length; i++) {
+            if (tracks[i] && typeof tracks[i].stop === 'function') {
+              tracks[i].stop();
+            }
+          }
+        }
+      }
+
+      function onCameraFrame(callback) {
+        if (typeof callback !== 'function') {
+          return function() {};
+        }
+        _cameraFrameListeners.push(callback);
+        return function() {
+          var next = [];
+          for (var i = 0; i < _cameraFrameListeners.length; i++) {
+            if (_cameraFrameListeners[i] !== callback) next.push(_cameraFrameListeners[i]);
+          }
+          _cameraFrameListeners = next;
+        };
+      }
+
+      function _micFallbackConstraints(constraints) {
+        return constraints || { audio: true, video: false };
+      }
+
+      function _makeMicRequestId() {
+        _micRequestSeq += 1;
+        return 'mic-' + Date.now() + '-' + _micRequestSeq;
+      }
+
+      function _emitMicChunk(payload) {
+        var detail = {
+          requestId: payload.requestId,
+          samples: payload.samples || null,
+          sampleRate: payload.sampleRate || 0,
+          timestamp: payload.timestamp || Date.now()
+        };
+        for (var i = 0; i < _micChunkListeners.length; i++) {
+          try {
+            _micChunkListeners[i](detail);
+          } catch (err) {
+            setTimeout(function() { throw err; }, 0);
+          }
+        }
+        if (typeof CustomEvent !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('clay:mic-chunk', { detail: detail }));
+        }
+      }
+
+      function _wrapMicStream(stream, requestId) {
+        if (!stream) return stream;
+        try {
+          Object.defineProperty(stream, '__clayMicRequestId', {
+            value: requestId,
+            configurable: true
+          });
+        } catch (err) {}
+        return stream;
+      }
+
+      function requestMicrophone(constraints) {
+        if (
+          typeof navigator === 'undefined' ||
+          !navigator.mediaDevices ||
+          typeof navigator.mediaDevices.getUserMedia !== 'function'
+        ) {
+          return Promise.reject(new Error('Microphone is not available in this browser.'));
+        }
+        var requestId = _makeMicRequestId();
+        delete _micStopNotified[requestId];
+        return navigator.mediaDevices.getUserMedia(_micFallbackConstraints(constraints))
+          .then(function(stream) {
+            _wrapMicStream(stream, requestId);
+            _micSessions[requestId] = { stream: stream };
+            return stream;
+          });
+      }
+
+      function stopMicrophone(stream) {
+        var requestId = typeof stream === 'string'
+          ? stream
+          : stream && stream.__clayMicRequestId
+          ? stream.__clayMicRequestId
+          : null;
+        var session = requestId ? _micSessions[requestId] : null;
+        if (requestId) delete _micSessions[requestId];
+        if (session) stream = session.stream;
+        if (stream && stream.getTracks) {
+          var tracks = stream.getTracks();
+          for (var i = 0; i < tracks.length; i++) {
+            if (tracks[i] && typeof tracks[i].stop === 'function') {
+              tracks[i].stop();
+            }
+          }
+        }
+      }
+
+      function onMicChunk(callback) {
+        if (typeof callback !== 'function') {
+          return function() {};
+        }
+        _micChunkListeners.push(callback);
+        return function() {
+          var next = [];
+          for (var i = 0; i < _micChunkListeners.length; i++) {
+            if (_micChunkListeners[i] !== callback) next.push(_micChunkListeners[i]);
+          }
+          _micChunkListeners = next;
+        };
+      }
+
+
+      function _applyBgCSS() {
+        _detectCanvas();
+        if (!_canvas) return;
+        if (_bgState.mode === 'none') {
+          _canvas.style.background = '';
+        } else if (_bgState.mode === 'solid') {
+          _canvas.style.background = _bgState.color;
+        } else if (_bgState.mode === 'image') {
+          if (_bgState.imageDataURL) {
+            var fitCss = _bgState.fit === 'fill' ? '100% 100%' : _bgState.fit;
+            _canvas.style.backgroundColor = _bgState.color;
+            _canvas.style.backgroundImage = 'url("' + _bgState.imageDataURL + '")';
+            _canvas.style.backgroundSize = fitCss;
+            _canvas.style.backgroundPosition = 'center';
+            _canvas.style.backgroundRepeat = 'no-repeat';
+          } else {
+            _canvas.style.backgroundImage = '';
+            _canvas.style.backgroundColor = _bgState.color;
+          }
+        }
+      }
+
+      function setBackground(state) {
+        state = state || {};
+        _bgState.mode = state.mode || 'none';
+        _bgState.color = state.color || '#ffffff';
+        _bgState.fit = state.fit || 'cover';
+        if (state.image && state.image !== _bgState.imageDataURL) {
+          _bgState.imageDataURL = state.image;
+          _bgState.imageEl = null;
+          _applyBgCSS();
+          var img = new Image();
+          img.onload = function() {
+            if (_bgState.imageDataURL !== state.image) return;
+            _bgState.imageEl = img;
+          };
+          img.src = state.image;
+        } else if (!state.image) {
+          _bgState.imageEl = null;
+          _bgState.imageDataURL = null;
+        }
+        _applyBgCSS();
+      }
+
+      function getBackground() {
+        return { mode: _bgState.mode, color: _bgState.color, fit: _bgState.fit };
+      }
+
+      function setCanvas(el) {
+        _canvas = el;
+        _area = el ? el.parentElement : document.querySelector('.tool-canvas-area');
+        if (_bgState.mode !== 'none') _applyBgCSS();
+      }
+
+      function setExportDimensions(w, h) {
+        _detectCanvas();
+        _exportMode = 'fixed';
+        _exportWidth = Math.max(1, Math.round(w || 1));
+        _exportHeight = Math.max(1, Math.round(h || 1));
+        if (_canvas) {
+          _canvas.width = _exportWidth;
+          _canvas.height = _exportHeight;
+        }
+        if (window.p5 && typeof window.resizeCanvas === 'function') window.resizeCanvas(_exportWidth, _exportHeight);
+        if (window.renderer && window.renderer.setSize) window.renderer.setSize(_exportWidth, _exportHeight, false);
+        if (window.hydra && window.hydra.setResolution) window.hydra.setResolution(_exportWidth, _exportHeight);
+        window.dispatchEvent(new Event('resize'));
+      }
+
+      function fitToArea() {}
+
+      function getExportDimensions() {
+        if (_exportMode === 'fixed') return { width: _exportWidth, height: _exportHeight, mode: 'fixed' };
+        _detectCanvas();
+        return { width: _canvas ? _canvas.width : 0, height: _canvas ? _canvas.height : 0, mode: 'auto' };
+      }
+
+      function isFixedExportMode() { return _exportMode === 'fixed'; }
+
+      function _onAreaResize() {
+        var r = window.renderer || window.threeRenderer;
+        if (!r || !r.setSize) return;
+        if (_resizeRAF) cancelAnimationFrame(_resizeRAF);
+        _resizeRAF = requestAnimationFrame(function() {
+          _detectCanvas();
+          if (!_area) return;
+          var w = _area.clientWidth;
+          var h = _area.clientHeight;
+          if (w <= 0 || h <= 0) return;
+          r.setSize(w, h);
+          window.dispatchEvent(new Event('resize'));
+        });
+      }
+      if (typeof ResizeObserver !== 'undefined' && _area) {
+        new ResizeObserver(_onAreaResize).observe(_area);
+      }
+      window.addEventListener('resize', _onAreaResize);
+
+      setTimeout(function() {
+        _detectCanvas();
+        if (_bgState.mode !== 'none') _applyBgCSS();
+      }, 500);
+
+      function getMousePos(event) {
+        _detectCanvas();
+        if (!_canvas) return { x: 0, y: 0 };
+        var rect = _canvas.getBoundingClientRect();
+        var scaleX = _canvas.width / rect.width;
+        var scaleY = _canvas.height / rect.height;
+        var touch = event.touches && event.touches[0]
+          ? event.touches[0]
+          : event.changedTouches && event.changedTouches[0]
+          ? event.changedTouches[0]
+          : null;
+        var clientX = touch ? touch.clientX : event.clientX;
+        var clientY = touch ? touch.clientY : event.clientY;
+        return {
+          x: (clientX - rect.left) * scaleX,
+          y: (clientY - rect.top) * scaleY
+        };
+      }
+
+      function drawImage(ctx, img, x, y, w, h, fit) {
+        if (!img || !img.width || !img.height) return;
+        fit = fit || 'cover';
+        var ar = img.width / img.height;
+        var car = w / h;
+        var sx = 0, sy = 0, sw = img.width, sh = img.height;
+        var dx = x, dy = y, dw = w, dh = h;
+
+        if (fit === 'cover') {
+          if (ar > car) { sw = img.height * car; sx = (img.width - sw) / 2; }
+          else { sh = img.width / car; sy = (img.height - sh) / 2; }
+        } else if (fit === 'contain') {
+          if (ar > car) { dh = w / ar; dy = y + (h - dh) / 2; }
+          else { dw = h * ar; dx = x + (w - dw) / 2; }
+        }
+
+        ctx.drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh);
+      }
+
+      return {
+        setCanvas: setCanvas,
+        setBackground: setBackground,
+        getBackground: getBackground,
+        setExportDimensions: setExportDimensions,
+        fitToArea: fitToArea,
+        getExportDimensions: getExportDimensions,
+        isFixedExportMode: isFixedExportMode,
+        requestCamera: requestCamera,
+        stopCamera: stopCamera,
+        onCameraFrame: onCameraFrame,
+        requestMicrophone: requestMicrophone,
+        stopMicrophone: stopMicrophone,
+        onMicChunk: onMicChunk,
+        getMousePos: getMousePos,
+        drawImage: drawImage
+      };
+    })();
+
+    window.ChatoolyCanvas = window.CanvasRuntimeAPI;
+    window.ChatoolyControls = window.ControlsAPI;
+
+    (function() {
+      var srcDesc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src');
+      if (srcDesc && srcDesc.set) {
+        Object.defineProperty(HTMLImageElement.prototype, 'src', {
+          get: srcDesc.get,
+          set: function(val) {
+            if (val && typeof val === 'string' && !val.startsWith('data:') && !this.crossOrigin) {
+              this.crossOrigin = 'anonymous';
+            }
+            srcDesc.set.call(this, val);
+          },
+          configurable: true,
+          enumerable: true
+        });
+      }
+    })();
+
+    window.loadImage = function(src, callback) {
+      var img = new Image();
+      if (src && typeof src === 'string' && !src.startsWith('data:')) {
+        img.crossOrigin = 'anonymous';
+      }
+      img.onload = function() { if (callback) callback(img); };
+      img.onerror = function() { console.error('Failed to load image:', src); };
+      img.src = src;
+      return img;
+    };
+  
+  </script>
+  <script>
+    var canvas = document.getElementById('canvas');
+    var ctx = canvas.getContext('2d');
+    var __ctArea = canvas.parentElement;
+    var __maxDim = (window.innerWidth <= 768) ? 960 : 4096;
+
+    function resizeCanvas() {
+      var cs = getComputedStyle(__ctArea);
+      canvas.width = Math.min(__maxDim, __ctArea.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight));
+      canvas.height = Math.min(__maxDim, __ctArea.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom));
+    }
+    window.addEventListener('resize', resizeCanvas);
+    resizeCanvas();
+
+    var controls = (function() {
+      var _v = {"mode":"Ink","shapeSize":32,"shapeSpacing":18,"inkSpread":14,"whiteTextBlur":true,"blurAmount":5.5,"whiteTextThreshold":true,"thresholdAmount":130,"text":"#FuXiang\nDesign\nPortfolio","subtitle":"© FUXIANG. All rights reserved.","bottomText":"Brand Visual / IP Commercialization / C4D & AIGC Workflow","fontPicker":{"family":"Merriweather","style":"normal","weight":400,"url":null},"fontSize":170,"subtitleSize":18,"bottomTextSize":18,"letterSpacing":-2,"lineHeight":1,"textAlign":"Center","positionH":"Center","positionV":"Middle","textColor":"#067AFF","videoColor":"#002AFF","bgColor":"#030949","elementVideo":"https://base44.app/api/apps/69cbcd44d3da2a5cef013f5e/files/mp/public/69cbcd44d3da2a5cef013f5e/a2c92fc72_elementVideo_mqepy4ac.mp4","elementScale":2.14,"elementOpacity":50,"bgTexture":"https://base44.app/api/apps/69cbcd44d3da2a5cef013f5e/files/mp/public/69cbcd44d3da2a5cef013f5e/5acba6e14_bgTexture_mosfqkte.jpg","bgTextureOpacity":85,"bgTextureBlend":"overlay","displaceJitterX":4.5,"displaceJitterY":2,"displaceScale":1.03};
+      var _defaults = JSON.parse(JSON.stringify(_v));
+      function _hexToRgb(hex) {
+        var h = String(hex || '').replace('#', '');
+        if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+        if (h.length !== 6 || !/^[0-9a-fA-F]{6}$/.test(h)) return null;
+        return {
+          r: parseInt(h.slice(0, 2), 16),
+          g: parseInt(h.slice(2, 4), 16),
+          b: parseInt(h.slice(4, 6), 16)
+        };
+      }
+      function _clamp(n, min, max) { return Math.min(max, Math.max(min, n)); }
+      function _hexToRgbaCss(hex, opacity0to100) {
+        var rgb = _hexToRgb(hex);
+        if (!rgb) return 'rgba(0,0,0,1)';
+        var op = opacity0to100 != null && !isNaN(Number(opacity0to100)) ? Number(opacity0to100) : 100;
+        var a = _clamp(op, 0, 100) / 100;
+        return 'rgba(' + rgb.r + ',' + rgb.g + ',' + rgb.b + ',' + a + ')';
+      }
+      var api = {
+        get: function(k) { return _v[k]; },
+        getAll: function() { return Object.assign({}, _v); },
+        getDefaults: function() { return JSON.parse(JSON.stringify(_defaults)); },
+        getColorWithAlpha: function(baseKey) { return _hexToRgbaCss(_v[baseKey], _v[baseKey + '_opacity']); },
+        set: function(k, v) { _v[k] = v; },
+        onChange: function() {},
+        onAny: function() {},
+        onAction: function() {}
+      };
+      window.ControlsAPI = api;
+      window.ChatoolyControls = api;
+      return api;
+    })();
+
+    
+
+    // Creative Code
+    {
+      // @clay-no-bg-control
+const canvasEl = canvas;
+let w, h;
+let particles = [];
+let mouseTrail = [];
+let splashParticles = [];
+let customShapePath = null;
+let isDrawingShape = false;
+let currentDrawingPath = [];
+let wasHandClosed = false;
+let smoothedHandPos = [];
+const SMOOTH_FACTOR = 0.25;
+
+const DEFAULT_TEXTURE_URL = 'https://base44.app/api/apps/69cbcd44d3da2a5cef013f5e/files/mp/public/69cbcd44d3da2a5cef013f5e/86e505144_Aweti_3.png';
+let bgTextureObj = null;
+let lastBgTextureUrl = '';
+
+function updateBgTexture() {
+    const url = controls.get('bgTexture') || DEFAULT_TEXTURE_URL;
+    if (url && url !== lastBgTextureUrl) {
+        lastBgTextureUrl = url;
+        bgTextureObj = new Image();
+        bgTextureObj.crossOrigin = "anonymous";
+        bgTextureObj.src = url;
+    }
+}
+
+let elementVideoObj = null;
+let lastElementVideoUrl = '';
+let cachedVideoCanvas = null;
+let lastVideoFrameTime = 0;
+let displaceOffsetX = 0;
+let displaceOffsetY = 0;
+let lastDisplaceTime = 0;
+let displaceRotation = 0;
+let displaceScaleX = 1;
+let displaceScaleY = 1;
+
+const DEFAULT_VIDEO_URL = 'https://base44.app/api/apps/69cbcd44d3da2a5cef013f5e/files/mp/public/69cbcd44d3da2a5cef013f5e/55b4ead20_Vase01.mp4';
+let heroEffectInViewport = true;
+
+function setHeroEffectActive(active) {
+    heroEffectInViewport = active;
+    const shouldRun = heroEffectInViewport && !document.hidden;
+    if (!elementVideoObj) return;
+    if (shouldRun) {
+        elementVideoObj.play().catch(() => {});
+    } else {
+        elementVideoObj.pause();
+    }
+}
+
+window.addEventListener('message', (event) => {
+    if (!event.data || event.data.type !== 'hero-effect-visibility') return;
+    setHeroEffectActive(Boolean(event.data.active));
+});
+
+document.addEventListener('visibilitychange', () => {
+    setHeroEffectActive(heroEffectInViewport);
+});
+
+function updateElementVideo() {
+    const url = controls.get('elementVideo') || DEFAULT_VIDEO_URL;
+    if (url && url !== lastElementVideoUrl) {
+        lastElementVideoUrl = url;
+        if (elementVideoObj) {
+            elementVideoObj.pause();
+            elementVideoObj.removeAttribute('src');
+            elementVideoObj.load();
+        }
+        elementVideoObj = document.createElement('video');
+        elementVideoObj.crossOrigin = "anonymous";
+        elementVideoObj.loop = true;
+        elementVideoObj.muted = true;
+        elementVideoObj.playsInline = true;
+        elementVideoObj.autoplay = true;
+        elementVideoObj.src = url;
+        elementVideoObj.play().catch(e => console.warn("Video autoplay failed", e));
+    }
+}
+
+let mouse = { x: -1000, y: -1000, isDown: false, clickX: -1000, clickY: -1000, clickTime: 0, vx: 0, vy: 0 };
+
+controls.onChange('mode', (newMode) => {
+    if (newMode === 'Ink') {
+        controls.set('textColor', '#CCD270');
+        controls.set('videoColor', '#21211A');
+        controls.set('bgColor', '#564E25');
+    } else if (newMode === 'Camera Hands') {
+        controls.set('textColor', '#151515');
+        controls.set('videoColor', '#50503E');
+        controls.set('bgColor', '#A4A3A3');
+    }
+});
+
+// SVG Filters for Ink and Sharp Text
+const gooFilterId = 'goo-' + Math.random().toString(36).substr(2, 9);
+const sharpFilterId = 'sharp-' + Math.random().toString(36).substr(2, 9);
+const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+svg.style.position = 'absolute';
+svg.style.width = '0';
+svg.style.height = '0';
+svg.innerHTML = `
+    <filter id="${gooFilterId}" color-interpolation-filters="sRGB">
+        <feGaussianBlur in="SourceGraphic" stdDeviation="8" result="blur" id="${gooFilterId}-blur" />
+        <feColorMatrix in="blur" mode="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 80 -40" result="goo" id="${gooFilterId}-matrix" />
+    </filter>
+    <filter id="${sharpFilterId}">
+        <feComponentTransfer in="SourceGraphic">
+            <feFuncA type="discrete" tableValues="0 1" />
+        </feComponentTransfer>
+    </filter>
+`;
+document.body.appendChild(svg);
+
+function createCanvasBuffer(width, height) {
+    if (typeof OffscreenCanvas !== 'undefined') {
+        return new OffscreenCanvas(width, height);
+    }
+
+    const buffer = document.createElement('canvas');
+    buffer.width = width;
+    buffer.height = height;
+    return buffer;
+}
+
+// Canvas buffer for title-image sampling (never appended to DOM).
+const _offscreen = createCanvasBuffer(1, 1);
+const _offCtx = _offscreen.getContext('2d', { willReadFrequently: true });
+const titleMaskImage = new Image();
+let titleMaskReady = false;
+titleMaskImage.onload = function() {
+    titleMaskReady = true;
+    cache = {};
+};
+titleMaskImage.onerror = function() {
+    titleMaskReady = false;
+    cache = {};
+};
+titleMaskImage.src = './fuxiang-title-mask.png';
+
+canvasEl.addEventListener('mousemove', (e) => {
+    const pos = CanvasRuntimeAPI.getMousePos(e);
+    const nx = pos.x;
+    const ny = pos.y;
+    if (mouse.x !== -1000) {
+        mouse.vx = nx - mouse.x;
+        mouse.vy = ny - mouse.y;
+    }
+    mouse.x = nx;
+    mouse.y = ny;
+    
+    if (controls.get('mode') === 'Shape' && isDrawingShape) {
+        currentDrawingPath.push({x: mouse.x, y: mouse.y});
+    } else if (controls.get('mode') === 'Ink') {
+        const last = mouseTrail[mouseTrail.length - 1];
+        const dist = last ? Math.hypot(mouse.x - last.x, mouse.y - last.y) : Infinity;
+        if (last && dist > 3 && dist < 1000) {
+            const steps = Math.floor(dist / 3);
+            for(let i=1; i<=steps; i++) {
+                mouseTrail.push({
+                    x: last.x + (mouse.x - last.x) * (i / steps),
+                    y: last.y + (mouse.y - last.y) * (i / steps),
+                    birth: Date.now(),
+                    sizeMult: Math.random() * 0.2 + 0.9
+                });
+            }
+        } else if (dist > 3) {
+            mouseTrail.push({ x: mouse.x, y: mouse.y, birth: Date.now(), sizeMult: Math.random() * 0.2 + 0.9 });
+        }
+    }
+});
+
+canvasEl.addEventListener('mousedown', (e) => {
+    mouse.isDown = true;
+    const pos = CanvasRuntimeAPI.getMousePos(e);
+    mouse.x = pos.x;
+    mouse.y = pos.y;
+    mouse.clickX = mouse.x;
+    mouse.clickY = mouse.y;
+    mouse.clickTime = Date.now();
+    
+    if (controls.get('mode') === 'Shape') {
+        isDrawingShape = true;
+        currentDrawingPath = [{x: mouse.x, y: mouse.y}];
+    } else if (controls.get('mode') === 'Ink') {
+        const spread = controls.get('inkSpread') || 6;
+        mouseTrail.push({ x: mouse.x, y: mouse.y, birth: Date.now(), sizeMult: 1.5 });
+        splashParticles.push({ x: mouse.x, y: mouse.y, vx: 0, vy: 0, size: spread * 4, birth: Date.now(), delay: 1500, fadeTime: 600, isBlot: true });
+        for(let i=0; i<30; i++) {
+            const angle = Math.random() * Math.PI * 2;
+            const speed = Math.random() * 18 + 6;
+            splashParticles.push({ x: mouse.x, y: mouse.y, vx: Math.cos(angle) * speed, vy: Math.sin(angle) * speed, size: Math.random() * spread * 1.5 + spread, birth: Date.now(), delay: 1500, fadeTime: 600, isBlot: false });
+        }
+        for(let i=0; i<20; i++) {
+            const angle = Math.random() * Math.PI * 2;
+            const speed = Math.random() * 4 + 1;
+            splashParticles.push({ x: mouse.x + (Math.random()-0.5)*20, y: mouse.y + (Math.random()-0.5)*20, vx: Math.cos(angle) * speed, vy: Math.sin(angle) * speed, size: Math.random() * spread * 0.8 + 2, birth: Date.now(), delay: 1200, fadeTime: 500, isBlot: false });
+        }
+    }
+});
+
+canvasEl.addEventListener('mouseup', () => {
+    mouse.isDown = false;
+    if (controls.get('mode') === 'Shape' && isDrawingShape) {
+        isDrawingShape = false;
+        if (currentDrawingPath.length > 5) {
+            let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+            currentDrawingPath.forEach(p => { if(p.x < minX) minX = p.x; if(p.x > maxX) maxX = p.x; if(p.y < minY) minY = p.y; if(p.y > maxY) maxY = p.y; });
+            let ccx = (minX + maxX) / 2, ccy = (minY + maxY) / 2;
+            let sz = Math.max(maxX - minX, maxY - minY) / 2;
+            if (sz === 0) sz = 1;
+            customShapePath = currentDrawingPath.map(p => ({ x: (p.x - ccx) / sz, y: (p.y - ccy) / sz }));
+        }
+        currentDrawingPath = [];
+    }
+});
+
+let cache = {};
+let videoEl;
+let handsDetector;
+let cameraHandsPredictions = [];
+let cameraHandsInitialized = false;
+let cameraError = '';
+let cameraLoading = false;
+let cameraReady = false;
+let handsSending = false;
+
+const CONNECTIONS = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+
+function drawStar(targetCtx, x, y, r1, r2, npoints) {
+  let angle = (Math.PI * 2) / npoints;
+  let half = angle / 2;
+  targetCtx.beginPath();
+  for (let a = -Math.PI / 2; a < Math.PI * 2 - Math.PI / 2; a += angle) {
+    targetCtx.lineTo(x + Math.cos(a) * r2, y + Math.sin(a) * r2);
+    targetCtx.lineTo(x + Math.cos(a + half) * r1, y + Math.sin(a + half) * r1);
+  }
+  targetCtx.closePath();
+}
+
+async function initCameraHands() {
+    if (cameraHandsInitialized) return;
+    if (cameraLoading) return;
+    if (typeof Hands === 'undefined') { cameraError = 'MediaPipe Hands library not loaded.'; return; }
+    
+    cameraLoading = true;
+    cameraHandsInitialized = true;
+    cameraError = '';
+    
+    videoEl = document.createElement("video");
+    videoEl.setAttribute('autoplay', '');
+    videoEl.setAttribute('playsinline', '');
+    videoEl.setAttribute('muted', '');
+    videoEl.muted = true;
+    videoEl.style.cssText = 'position:fixed;top:-9999px;left:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;';
+    document.body.appendChild(videoEl);
+
+    handsDetector = new Hands({
+        locateFile: (f) => "https://cdn.jsdelivr.net/npm/@mediapipe/hands/" + f
+    });
+    handsDetector.setOptions({ maxNumHands: 6, modelComplexity: 1, minDetectionConfidence: 0.7, minTrackingConfidence: 0.7 });
+    handsDetector.onResults((res) => { 
+        const rawHands = res.multiHandLandmarks || [];
+        if (rawHands.length === 0) {
+            smoothedHandPos = [];
+        } else {
+            if (smoothedHandPos.length === 0) {
+                smoothedHandPos = JSON.parse(JSON.stringify(rawHands));
+            } else {
+                rawHands.forEach((hand, hIdx) => {
+                    if (smoothedHandPos[hIdx]) {
+                        hand.forEach((pt, pIdx) => {
+                            smoothedHandPos[hIdx][pIdx].x += (pt.x - smoothedHandPos[hIdx][pIdx].x) * SMOOTH_FACTOR;
+                            smoothedHandPos[hIdx][pIdx].y += (pt.y - smoothedHandPos[hIdx][pIdx].y) * SMOOTH_FACTOR;
+                        });
+                    } else {
+                        smoothedHandPos[hIdx] = hand;
+                    }
+                });
+                if (smoothedHandPos.length > rawHands.length) {
+                    smoothedHandPos.splice(rawHands.length);
+                }
+            }
+        }
+        cameraHandsPredictions = rawHands; 
+        handsSending = false; 
+    });
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        cameraLoading = false;
+        cameraReady = false;
+        cameraError = 'Camera API not available. Open this tool in a standalone browser tab with HTTPS.';
+        return;
+    }
+
+    try {
+        const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480, facingMode: 'user' } });
+        videoEl.srcObject = stream;
+        await videoEl.play();
+        cameraReady = true;
+        cameraLoading = false;
+        
+        async function processFrame() {
+            if (!cameraReady || !videoEl || videoEl.readyState < 2) { requestAnimationFrame(processFrame); return; }
+            if (!handsSending) {
+                handsSending = true;
+                try { await handsDetector.send({ image: videoEl }); } catch(e) { handsSending = false; }
+            }
+            requestAnimationFrame(processFrame);
+        }
+        processFrame();
+    } catch(err) {
+        cameraLoading = false;
+        cameraReady = false;
+        cameraHandsInitialized = false; 
+        if (err.name === 'SecurityError' || err.name === 'NotAllowedError') {
+            cameraError = 'Camera blocked by browser security. Open this tool in a standalone tab (not an iframe).';
+        } else if (err.name === 'NotFoundError') {
+            cameraError = 'No camera found on this device.';
+        } else if (err.name === 'NotReadableError') {
+            cameraError = 'Camera is in use by another application.';
+        } else {
+            cameraError = 'Camera error: ' + err.message;
+        }
+        console.warn('Camera init failed:', err);
+    }
+}
+
+function renderText(targetCtx, tw, th, useStroke, strokeWidth) {
+    useStroke = useStroke || false;
+    strokeWidth = strokeWidth || 10;
+    const text = controls.get('text') || "WHAT\nARE\nYOU\nLOOKING\nAT";
+    const font = controls.get('fontPicker') || {family: 'system-ui', weight: 400};
+    const fontFamily = font.family || font;
+    const fontWeight = font.weight || 400;
+    const fontSize = controls.get('fontSize') || 145;
+    const letterSpacing = controls.get('letterSpacing') || -4;
+    const lineHeightMult = controls.get('lineHeight') || 0.66;
+    const align = controls.get('textAlign') || 'Center';
+    const posV = controls.get('positionV') || 'Middle';
+    
+    targetCtx.font = `${fontWeight} ${fontSize}px ${fontFamily}`;
+    targetCtx.textBaseline = 'middle';
+    
+    const lines = String(text).split('\n');
+    const lineHeight = fontSize * lineHeightMult;
+    const totalHeight = (lines.length - 1) * lineHeight;
+    
+    let startY = th/2 - totalHeight/2;
+    if (posV === 'Top') startY = totalHeight/2 + 100;
+    if (posV === 'Bottom') startY = th - totalHeight/2 - 100;
+    
+    lines.forEach((line, i) => {
+        let y = startY + i * lineHeight;
+        let totalWidth = 0;
+        for(let j=0; j<line.length; j++) totalWidth += targetCtx.measureText(line[j]).width + letterSpacing;
+        totalWidth -= letterSpacing;
+        let lx = tw/2;
+        if (align === 'Left') lx = tw/2 - 400;
+        if (align === 'Right') lx = tw/2 + 400;
+        if (align === 'Center') lx -= totalWidth/2;
+        if (align === 'Right') lx -= totalWidth;
+        for(let j=0; j<line.length; j++) {
+            targetCtx.fillText(line[j], lx, y);
+            if (useStroke) { targetCtx.lineWidth = strokeWidth; targetCtx.lineJoin = 'round'; targetCtx.lineCap = 'round'; targetCtx.strokeText(line[j], lx, y); }
+            lx += targetCtx.measureText(line[j]).width + letterSpacing;
+        }
+    });
+}
+
+function renderTitleMaskImage(targetCtx, tw, th) {
+    if (!titleMaskReady || !titleMaskImage.naturalWidth || !titleMaskImage.naturalHeight) return false;
+
+    const fontSize = controls.get('fontSize') || 145;
+    const posV = controls.get('positionV') || 'Middle';
+    const ratio = titleMaskImage.naturalWidth / titleMaskImage.naturalHeight;
+    const maxWidth = tw * (tw <= 768 ? 0.9 : 0.56);
+    let drawHeight = fontSize * 3.25;
+    let drawWidth = drawHeight * ratio;
+
+    if (drawWidth > maxWidth) {
+        drawWidth = maxWidth;
+        drawHeight = drawWidth / ratio;
+    }
+
+    const x = (tw - drawWidth) / 2;
+    let y = th / 2 - drawHeight / 2;
+    if (posV === 'Top') y = 100;
+    if (posV === 'Bottom') y = th - drawHeight - 100;
+
+    targetCtx.drawImage(titleMaskImage, x, y, drawWidth, drawHeight);
+    return true;
+}
+
+function initParticles() {
+    const text = controls.get('text') || "WHAT\nARE\nYOU\nLOOKING\nAT";
+    const font = controls.get('fontPicker') || {family: 'system-ui', weight: 400};
+    const fontFamily = font.family || font;
+    const fontWeight = font.weight || 400;
+    const fontSize = controls.get('fontSize') || 145;
+    const mode = controls.get('mode') || 'Camera Hands';
+    const spacing = controls.get('shapeSpacing') || 10;
+    const letterSpacing = controls.get('letterSpacing') || -8;
+    const lineHeightMult = controls.get('lineHeight') || 0.8;
+    const align = controls.get('textAlign') || 'Center';
+    const posV = controls.get('positionV') || 'Middle';
+    
+    const subtitle = controls.get('subtitle') || '';
+    const subtitleSize = controls.get('subtitleSize') || 24;
+    if (cache.text === text && cache.font === fontFamily && Number(cache.fontSize) === Number(fontSize) && cache.mode === mode && Number(cache.spacing) === Number(spacing) && Number(cache.letterSpacing) === Number(letterSpacing) && Number(cache.lineHeight) === Number(lineHeightMult) && cache.w === w && cache.h === h && cache.align === align && cache.posV === posV && cache.subtitle === subtitle && Number(cache.subtitleSize) === Number(subtitleSize)) return;
+    cache = { text, font: fontFamily, fontSize, mode, spacing, letterSpacing, lineHeight: lineHeightMult, w, h, align, posV, subtitle, subtitleSize };
+    
+    if (mode === 'Camera Hands') {
+        particles = [];
+        _offscreen.width = 1; _offscreen.height = 1;
+        _offCtx.font = `${fontWeight} ${fontSize}px ${fontFamily}`;
+        
+        const lines = String(text).split('\n');
+        const lineHeight = fontSize * lineHeightMult;
+        const totalHeight = (lines.length - 1) * lineHeight;
+        let startY = h/2 - totalHeight/2;
+        if (posV === 'Top') startY = totalHeight/2 + 100;
+        if (posV === 'Bottom') startY = h - totalHeight/2 - 100;
+        
+        lines.forEach((line, i) => {
+            let y = startY + i * lineHeight;
+            let totalWidth = 0;
+            for(let j=0; j<line.length; j++) totalWidth += _offCtx.measureText(line[j]).width + letterSpacing;
+            totalWidth -= letterSpacing;
+            let lx = w/2;
+            if (align === 'Left') lx = w/2 - 400;
+            if (align === 'Right') lx = w/2 + 400;
+            if (align === 'Center') lx -= totalWidth/2;
+            if (align === 'Right') lx -= totalWidth;
+            for(let j=0; j<line.length; j++) {
+                const charW = _offCtx.measureText(line[j]).width;
+                particles.push({ char: line[j], baseX: lx + charW/2, baseY: y, x: lx + charW/2, y: y, vx: 0, vy: 0, fontSize, fontWeight, fontFamily });
+                lx += charW + letterSpacing;
+            }
+        });
+        return;
+    }
+    
+    _offscreen.width = w; _offscreen.height = h;
+    _offCtx.clearRect(0, 0, w, h);
+    const usedTitleMask = renderTitleMaskImage(_offCtx, w, h);
+    if (!usedTitleMask) {
+        _offCtx.fillStyle = 'white';
+        renderText(_offCtx, w, h);
+    }
+    
+    const imgData = _offCtx.getImageData(0, 0, w, h).data;
+    particles = [];
+    
+    let step = mode === 'Shape' ? spacing : (mode === 'Ink' ? 5 : 6);
+    if (step < 2) step = 2;
+    
+    for (let y = 0; y < h; y += step) {
+        for (let x = 0; x < w; x += step) {
+            const idx = (y * w + x) * 4;
+            if (imgData[idx + 3] > 64 || imgData[idx] > 128) {
+                let hue = Math.random() * 360;
+                particles.push({ baseX: x, baseY: y, x: x, y: y, vx: 0, vy: 0, color: `hsl(${hue}, 80%, 60%)`, stretchColor: `hsl(${(hue + 180) % 360}, 80%, 60%)`, noiseOffset: Math.random() * 1000 });
+            }
+        }
+    }
+}
+
+function drawCameraStatus() {
+    // Silent - removed background camera error/status text to keep the canvas clean
+}
+
+canvasEl.addEventListener('click', () => {
+    if (controls.get('mode') !== 'Ink' && cameraError && !cameraLoading) {
+        cameraError = '';
+        cameraHandsInitialized = false;
+        cameraReady = false;
+        if (videoEl && videoEl.srcObject) {
+            videoEl.srcObject.getTracks().forEach(t => t.stop());
+            videoEl.remove();
+            videoEl = null;
+        }
+        initCameraHands();
+    }
+});
+
+
+
+function getVideoDimensions() {
+    let vidH = h * 0.95;
+    let vidW = vidH * (640/480);
+    if (videoEl && videoEl.readyState >= 2) {
+        const vAspect = videoEl.videoWidth / videoEl.videoHeight;
+        vidW = vidH * vAspect;
+        if (vidW > w * 0.95) { vidW = w * 0.95; vidH = vidW / vAspect; }
+    }
+    return { vidW, vidH, sqX: w/2 - vidW/2, sqY: h/2 - vidH/2 };
+}
+
+function draw() {
+    w = Math.round(canvasEl.width);
+    h = Math.round(canvasEl.height);
+
+    if (!heroEffectInViewport || document.hidden) {
+        if (elementVideoObj && !elementVideoObj.paused) elementVideoObj.pause();
+        setTimeout(() => requestAnimationFrame(draw), 250);
+        return;
+    }
+
+    mouse.vx = (mouse.vx || 0) * 0.85;
+    mouse.vy = (mouse.vy || 0) * 0.85;
+    initParticles();
+    const mode = controls.get('mode') || 'Camera Hands';
+    
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = controls.get('bgColor') || '#ffffff';
+    ctx.fillRect(0, 0, w, h);
+    
+    // Update displacement offset at 8fps for handmade animation feel
+    const nowDisplace = Date.now();
+    if (nowDisplace - lastDisplaceTime > 1000 / 8) {
+        const jitterX = controls.get('displaceJitterX') ?? 2;
+        const jitterY = controls.get('displaceJitterY') ?? 2;
+        const rotJitter = 0.5;
+        const texScale = controls.get('displaceScale') ?? 1;
+        displaceOffsetX = Math.sin(nowDisplace * 0.002) * 1.5 + (Math.random() - 0.5) * jitterX;
+        displaceOffsetY = Math.cos(nowDisplace * 0.0015) * 1.5 + (Math.random() - 0.5) * jitterY;
+        displaceRotation = (Math.random() - 0.5) * rotJitter * (Math.PI / 180);
+        displaceScaleX = texScale + (Math.random() - 0.5) * 0.01;
+        displaceScaleY = texScale + (Math.random() - 0.5) * 0.01;
+        lastDisplaceTime = nowDisplace;
+    }
+    
+    updateBgTexture();
+    if (bgTextureObj && bgTextureObj.complete) {
+        ctx.save();
+        ctx.globalAlpha = (controls.get('bgTextureOpacity') ?? 50) / 100;
+        ctx.globalCompositeOperation = controls.get('bgTextureBlend') || 'overlay';
+        CanvasRuntimeAPI.drawImage(ctx, bgTextureObj, displaceOffsetX * 2, displaceOffsetY * 2, w, h, 'cover');
+        ctx.restore();
+    }
+    
+    if (mode === 'Camera Hands') {
+        ctx.save();
+        ctx.fillStyle = '#d1d1d1'; 
+        const dotSpacing = 30;
+        for (let gx = 0; gx <= w; gx += dotSpacing) {
+            for (let gy = 0; gy <= h; gy += dotSpacing) {
+                ctx.beginPath();
+                ctx.arc(gx, gy, 1, 0, Math.PI * 2);
+                ctx.fill();
+            }
+        }
+        ctx.restore();
+    }
+    
+    updateElementVideo();
+    if (elementVideoObj && elementVideoObj.readyState >= 2) {
+        const scale = controls.get('elementScale') || 0.8;
+        const opacity = (controls.get('elementOpacity') || 100) / 100;
+        const fgColor = controls.get('videoColor') || '#BDC76E';
+        
+        ctx.save();
+        ctx.globalAlpha = opacity;
+        ctx.globalCompositeOperation = 'screen'; 
+        
+        const aspect = elementVideoObj.videoWidth / elementVideoObj.videoHeight;
+        let iw = w * 0.5 * scale;
+        let ih = iw / aspect;
+        const ix = w/2 - iw/2;
+        const iy = h/2 - ih/2;
+        
+        const bg = (controls.get('bgColor') || '#ffffff').toLowerCase();
+        if (bg === '#ffffff' || bg === 'white') {
+            ctx.shadowBlur = 40;
+            ctx.shadowColor = 'rgba(0,0,0,0.2)';
+        }
+        
+        const now = Date.now();
+        if (!cachedVideoCanvas || cachedVideoCanvas.width !== Math.floor(iw) || cachedVideoCanvas.height !== Math.floor(ih) || now - lastVideoFrameTime > 1000 / 8) {
+            cachedVideoCanvas = createCanvasBuffer(Math.floor(iw), Math.floor(ih));
+            const tCtx = cachedVideoCanvas.getContext('2d');
+            
+            // Draw original video (white bg, black subject)
+            tCtx.drawImage(elementVideoObj, 0, 0, iw, ih);
+            
+            // Invert the image (white becomes black, black becomes white)
+            tCtx.globalCompositeOperation = 'difference';
+            tCtx.fillStyle = 'white';
+            tCtx.fillRect(0, 0, iw, ih);
+            
+            // Tint the white subject to the foreground color
+            tCtx.globalCompositeOperation = 'multiply';
+            tCtx.fillStyle = fgColor;
+            tCtx.fillRect(0, 0, iw, ih);
+            
+            lastVideoFrameTime = now;
+        }
+        
+        // Draw to main canvas with displacement offset for handmade animation feel
+        ctx.drawImage(cachedVideoCanvas, ix + displaceOffsetX * 3, iy + displaceOffsetY * 3, iw, ih);
+        ctx.restore();
+    }
+    
+    if (mode === 'Shape') {
+        if (!cameraError) initCameraHands();
+        if (!cameraReady && (cameraLoading || cameraError)) drawCameraStatus();
+        const vd = getVideoDimensions();
+        let isHandClosed = false;
+        let hx = mouse.x, hy = mouse.y;
+
+        if (smoothedHandPos && smoothedHandPos.length > 0) {
+            let hand = smoothedHandPos[0];
+            let pt = hand[8]; 
+            hx = vd.sqX + (1 - pt.x) * vd.vidW;
+            hy = vd.sqY + pt.y * vd.vidH;
+            
+            let foldedCount = 0;
+            const tips = [8, 12, 16, 20], bases = [5, 9, 13, 17];
+            for (let i = 0; i < 4; i++) {
+                const distTip = Math.hypot(hand[tips[i]].x - hand[0].x, hand[tips[i]].y - hand[0].y);
+                const distBase = Math.hypot(hand[bases[i]].x - hand[0].x, hand[bases[i]].y - hand[0].y);
+                if (distTip < distBase * 0.9) foldedCount++;
+            }
+            isHandClosed = foldedCount >= 3;
+        }
+
+        if (smoothedHandPos && smoothedHandPos.length > 0) {
+            if (isHandClosed && !wasHandClosed) { isDrawingShape = true; currentDrawingPath = [{x: hx, y: hy}]; }
+            else if (isHandClosed && wasHandClosed && isDrawingShape) { currentDrawingPath.push({x: hx, y: hy}); }
+            else if (!isHandClosed && wasHandClosed && isDrawingShape) {
+                isDrawingShape = false;
+                if (currentDrawingPath.length > 5) {
+                    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+                    currentDrawingPath.forEach(p => { if(p.x < minX) minX = p.x; if(p.x > maxX) maxX = p.x; if(p.y < minY) minY = p.y; if(p.y > maxY) maxY = p.y; });
+                    let ccx = (minX + maxX) / 2, ccy = (minY + maxY) / 2, sz = Math.max(maxX - minX, maxY - minY) / 2;
+                    if (sz === 0) sz = 1;
+                    customShapePath = currentDrawingPath.map(p => ({ x: (p.x - ccx) / sz, y: (p.y - ccy) / sz }));
+                }
+                currentDrawingPath = [];
+            }
+            wasHandClosed = isHandClosed;
+        }
+
+        ctx.fillStyle = controls.get('textColor') || '#000000';
+        ctx.font = '20px system-ui'; ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+        ctx.fillText("Close hand to draw a shape", w/2, 50);
+        const size = controls.get('shapeSize') || 30;
+        particles.forEach(p => {
+            ctx.save(); ctx.translate(p.baseX, p.baseY);
+            ctx.fillStyle = 'white'; ctx.strokeStyle = 'black'; ctx.lineWidth = 2;
+            ctx.beginPath();
+            if (customShapePath) { customShapePath.forEach((pt, i) => { if (i === 0) ctx.moveTo(pt.x * size, pt.y * size); else ctx.lineTo(pt.x * size, pt.y * size); }); ctx.closePath(); }
+            else { ctx.arc(0, 0, size, 0, Math.PI); }
+            ctx.fill(); ctx.stroke(); ctx.restore();
+        });
+        if (isDrawingShape && currentDrawingPath.length > 0) {
+            ctx.strokeStyle = 'black'; ctx.lineWidth = 3; ctx.beginPath();
+            currentDrawingPath.forEach((pt, i) => { if (i === 0) ctx.moveTo(pt.x, pt.y); else ctx.lineTo(pt.x, pt.y); });
+            ctx.stroke();
+        }
+        
+    } else if (mode === 'Camera Hands') {
+        initCameraHands();
+        if (!cameraReady && (cameraLoading || cameraError)) drawCameraStatus();
+        const vd = getVideoDimensions();
+        
+        let handData = smoothedHandPos.map(hand => {
+            const palm = { x: vd.sqX + (1 - hand[9].x) * vd.vidW, y: vd.sqY + hand[9].y * vd.vidH };
+            let foldedCount = 0;
+            const tips = [8, 12, 16, 20], bases = [5, 9, 13, 17];
+            for (let i = 0; i < 4; i++) {
+                const distTip = Math.hypot(hand[tips[i]].x - hand[0].x, hand[tips[i]].y - hand[0].y);
+                const distBase = Math.hypot(hand[bases[i]].x - hand[0].x, hand[bases[i]].y - hand[0].y);
+                if (distTip < distBase * 0.9) foldedCount++;
+            }
+            return { isFist: foldedCount >= 3, palm, landmarks: hand.map(pt => ({ x: vd.sqX + (1 - pt.x) * vd.vidW, y: vd.sqY + pt.y * vd.vidH })) };
+        });
+
+        let repelPoints = [];
+        handData.forEach(h => {
+            h.landmarks.forEach(pt => repelPoints.push(pt));
+            for (let [a, b] of CONNECTIONS) {
+                let p1 = h.landmarks[a], p2 = h.landmarks[b];
+                for (let i = 1; i <= 10; i++) { repelPoints.push({ x: p1.x + (p2.x - p1.x) * (i / 11), y: p1.y + (p2.y - p1.y) * (i / 11) }); }
+            }
+        });
+
+        handData.forEach(h => {
+            ctx.strokeStyle = '#DAE299'; ctx.globalAlpha = 0.8; ctx.lineWidth = 2;
+            for (let [a, b] of CONNECTIONS) {
+                ctx.beginPath(); ctx.moveTo(h.landmarks[a].x, h.landmarks[a].y); ctx.lineTo(h.landmarks[b].x, h.landmarks[b].y); ctx.stroke();
+            }
+        });
+        ctx.globalAlpha = 1.0;
+        
+        handData.forEach(h => {
+            h.landmarks.forEach(pt => {
+                ctx.fillStyle = '#ff00ff';
+                ctx.strokeStyle = '#ffffff';
+                ctx.lineWidth = 1.5;
+                drawStar(ctx, pt.x, pt.y, 8, 16, 5);
+                ctx.fill();
+                ctx.stroke();
+            });
+        });
+
+        particles.forEach(p => {
+            const TOUCH_RADIUS = 80; 
+            const AVOID_RADIUS = 45;
+            const FIST_RADIUS = 300;
+            
+            repelPoints.forEach(pt => { 
+                let dx = p.x - pt.x, dy = p.y - pt.y, dist = Math.sqrt(dx*dx + dy*dy); 
+                if (dist < TOUCH_RADIUS && dist > 0.1) { 
+                    let force = Math.pow((TOUCH_RADIUS - dist) / TOUCH_RADIUS, 1.5); 
+                    p.vx += (dx / dist) * force * 25; 
+                    p.vy += (dy / dist) * force * 25;
+                } 
+            });
+
+            handData.forEach(h => {
+                if (h.isFist) {
+                    let dx = p.x - h.palm.x, dy = p.y - h.palm.y, dist = Math.sqrt(dx*dx + dy*dy);
+                    if (dist < FIST_RADIUS && dist > 0.1) {
+                        let force = Math.pow((FIST_RADIUS - dist) / FIST_RADIUS, 2);
+                        p.vx += (dx / dist) * force * 450; 
+                        p.vy += (dy / dist) * force * 450;
+                    }
+                }
+            });
+            
+            let pullX = p.baseX - p.x;
+            let pullY = p.baseY - p.y;
+            let pullDist = Math.sqrt(pullX*pullX + pullY*pullY);
+            if (pullDist > 0) {
+                let pullForce = Math.min(pullDist * 0.2, 25); 
+                p.vx += (pullX / pullDist) * pullForce;
+                p.vy += (pullY / pullDist) * pullForce;
+            }
+            p.vx *= 0.65; p.vy *= 0.65; 
+            p.x += p.vx; p.y += p.vy;
+            
+            handData.forEach(h => {
+                if (!h.isFist) {
+                    h.landmarks.forEach(pt => {
+                        let dx = p.x - pt.x, dy = p.y - pt.y, dist = Math.sqrt(dx*dx + dy*dy);
+                        if (dist < AVOID_RADIUS && dist > 0.1) {
+                            let overlap = AVOID_RADIUS - dist;
+                            p.x += (dx / dist) * overlap;
+                            p.y += (dy / dist) * overlap;
+                            p.vx *= 0.4; p.vy *= 0.4;
+                        }
+                    });
+                }
+            });
+
+            ctx.fillStyle = controls.get('textColor') || '#000000';
+            ctx.font = `${p.fontWeight} ${p.fontSize}px ${p.fontFamily}`;
+            ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+            ctx.fillText(p.char, p.x, p.y);
+        });
+        
+    } else if (mode === 'Ink') {
+        const now = Date.now();
+        wasHandClosed = false;
+        const textColor = controls.get('textColor') || '#000000';
+        const spread = controls.get('inkSpread') || 6;
+        document.getElementById(`${gooFilterId}-blur`).setAttribute('stdDeviation', spread);
+        ctx.filter = `url(#${gooFilterId})`; ctx.fillStyle = textColor; ctx.strokeStyle = textColor;
+        ctx.beginPath();
+        particles.forEach(p => {
+            let dx = mouse.x - p.x, dy = mouse.y - p.y, dist = Math.sqrt(dx*dx + dy*dy);
+            if (dist < 100) { let force = (100 - dist) / 100; p.vx -= (dx / dist) * force * 2; p.vy -= (dy / dist) * force * 2; }
+            // Gentle push from splash click
+            const splashAge = now - mouse.clickTime;
+            if (splashAge < 800) {
+                let cdx = p.x - mouse.clickX, cdy = p.y - mouse.clickY, cdist = Math.sqrt(cdx*cdx + cdy*cdy);
+                if (cdist < 250 && cdist > 0.1) {
+                    const pushStrength = Math.pow((250 - cdist) / 250, 1.5) * (1 - splashAge / 800) * 6;
+                    p.vx += (cdx / cdist) * pushStrength;
+                    p.vy += (cdy / cdist) * pushStrength;
+                }
+            }
+            p.vx += (p.baseX - p.x) * 0.25; p.vy += (p.baseY - p.y) * 0.25; p.x += p.vx; p.y += p.vy; p.vx *= 0.6; p.vy *= 0.6;
+            ctx.moveTo(p.x, p.y); ctx.arc(p.x, p.y, spread * 1.5, 0, Math.PI * 2);
+        });
+        ctx.fill();
+        mouseTrail = mouseTrail.filter(p => now - p.birth < 2000);
+        ctx.beginPath();
+        mouseTrail.forEach(p => { const age = now - p.birth, life = Math.max(0, 1 - (age / 2000)), size = spread * 3 * life * (p.sizeMult || 1); ctx.moveTo(p.x, p.y); ctx.arc(p.x, p.y, size, 0, Math.PI * 2); });
+        ctx.fill();
+        splashParticles = splashParticles.filter(p => now - p.birth < p.delay + p.fadeTime);
+        ctx.beginPath();
+        splashParticles.forEach(p => {
+            const age = now - p.birth; let life = 1; if (age > p.delay) life = Math.max(0, 1 - ((age - p.delay) / p.fadeTime));
+            if (!p.isBlot && age < 500) { p.x += p.vx; p.y += p.vy; p.vx *= 0.88; p.vy *= 0.88; }
+            ctx.moveTo(p.x, p.y); ctx.arc(p.x, p.y, (p.size * 0.3) * life, 0, Math.PI * 2);
+        });
+        ctx.fill();
+        ctx.filter = 'none';
+
+        ctx.save();
+        ctx.fillStyle = '#ffffff';
+        const useBlur = controls.get('whiteTextBlur');
+        const useThreshold = controls.get('whiteTextThreshold');
+        let filterStr = '';
+        if (useBlur) filterStr += `blur(${controls.get('blurAmount') || 8}px) `;
+        if (useThreshold) {
+            const t = (controls.get('thresholdAmount') || 128) / 255;
+            const slope = 255;
+            const intercept = -slope * t + 0.5;
+            const threshFilter = document.querySelector(`#${sharpFilterId} feFuncA`);
+            if (threshFilter) { threshFilter.setAttribute('type', 'linear'); threshFilter.setAttribute('slope', slope); threshFilter.setAttribute('intercept', intercept); }
+            filterStr += `url(#${sharpFilterId}) `;
+        }
+        if (!filterStr) filterStr = 'none';
+        ctx.filter = filterStr.trim();
+        ctx.beginPath();
+        particles.forEach(p => { ctx.moveTo(p.x, p.y); ctx.arc(p.x, p.y, spread * 0.35, 0, Math.PI * 2); });
+        mouseTrail.forEach(p => { const age = now - p.birth, life = Math.max(0, 1 - (age / 2000)), size = spread * 0.7 * life * (p.sizeMult || 1); ctx.moveTo(p.x, p.y); ctx.arc(p.x, p.y, size, 0, Math.PI * 2); });
+        splashParticles.forEach(p => { const age = now - p.birth; let life = 1; if (age > p.delay) life = Math.max(0, 1 - ((age - p.delay) / p.fadeTime)); ctx.moveTo(p.x, p.y); ctx.arc(p.x, p.y, (p.size * 0.5) * life, 0, Math.PI * 2); });
+        ctx.fill();
+        ctx.restore();
+
+    }
+
+    // Subtitle rendering (Global)
+    const subtitle = controls.get('subtitle');
+    const text = controls.get('text') || "";
+    const fontSize = controls.get('fontSize') || 145;
+    const lineHeightMult = controls.get('lineHeight') || 0.66;
+    const lines = String(text).split('\n');
+    const totalHeight = (lines.length - 1) * (fontSize * lineHeightMult);
+    const posV = controls.get('positionV') || 'Middle';
+    let startY = h/2 - totalHeight/2;
+    if (posV === 'Top') startY = totalHeight/2 + 100;
+    if (posV === 'Bottom') startY = h - totalHeight/2 - 100;
+
+    if (subtitle) {
+        ctx.save();
+        ctx.fillStyle = controls.get('textColor') || '#ffffff';
+        const subSize = controls.get('subtitleSize') || 24;
+        const font = controls.get('fontPicker') || {family: 'system-ui', weight: 400};
+        const fontFamily = font.family || font;
+        ctx.font = `${font.weight || 400} ${subSize}px ${fontFamily}`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText(subtitle, w/2, startY - fontSize/2 - 35);
+        ctx.restore();
+    }
+
+    // Bottom text rendering (Global)
+    const bottomText = controls.get('bottomText');
+    if (bottomText) {
+        ctx.save();
+        ctx.fillStyle = controls.get('textColor') || '#ffffff';
+        const btmSize = controls.get('bottomTextSize') || 24;
+        const font = controls.get('fontPicker') || {family: 'system-ui', weight: 400};
+        const fontFamily = font.family || font;
+        ctx.font = `${font.weight || 400} ${btmSize}px ${fontFamily}`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        const endY = startY + totalHeight;
+        ctx.fillText(bottomText, w/2, endY + fontSize/2 + 35);
+        ctx.restore();
+    }
+
+    // Full-canvas texture overlay on top of everything
+    if (bgTextureObj && bgTextureObj.complete) {
+        ctx.save();
+        ctx.globalAlpha = (controls.get('bgTextureOpacity') ?? 50) / 100;
+        ctx.globalCompositeOperation = controls.get('bgTextureBlend') || 'overlay';
+        ctx.translate(w/2, h/2);
+        ctx.rotate(displaceRotation);
+        ctx.scale(displaceScaleX, displaceScaleY);
+        ctx.translate(-w/2, -h/2);
+        CanvasRuntimeAPI.drawImage(ctx, bgTextureObj, displaceOffsetX * 2, displaceOffsetY * 2, w + 20, h + 20, 'cover');
+        ctx.restore();
+    }
+
+    requestAnimationFrame(draw);
+}
+draw();
+    }
+
+    
+  </script>
+</body>
+</html>

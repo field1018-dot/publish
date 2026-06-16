@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FU XIANG hover image trail</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        width: 100%;
+        height: 100%;
+        margin: 0;
+        overflow: hidden;
+        background: transparent;
+      }
+
+      canvas {
+        display: block;
+        width: 100%;
+        height: 100%;
+        background: transparent;
+        cursor: crosshair;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="trail"></canvas>
+
+    <script>
+      const sources = [
+        "./鼠标拖拽效果/1.jpg",
+        "./鼠标拖拽效果/2.jpg",
+        "./鼠标拖拽效果/3.jpg",
+        "./鼠标拖拽效果/4.jpg",
+        "./鼠标拖拽效果/5.jpg",
+        "./鼠标拖拽效果/6.jpg",
+        "./鼠标拖拽效果/7.jpg",
+        "./鼠标拖拽效果/8.jpg",
+        "./鼠标拖拽效果/9.jpg",
+        "./鼠标拖拽效果/10.jpg",
+        "./鼠标拖拽效果/11.jpg",
+        "./鼠标拖拽效果/12.jpg",
+        "./鼠标拖拽效果/13.jpg",
+        "./鼠标拖拽效果/14.jpg",
+      ];
+
+      const canvas = document.querySelector("#trail");
+      const ctx = canvas.getContext("2d");
+      const images = [];
+      const active = [];
+      const maxActiveImages = 16;
+      const pointer = { x: -1000, y: -1000 };
+      let lastPoint = null;
+      let lastTime = performance.now();
+      let simTime = 0;
+      let cursorIndex = 0;
+
+      sources.forEach((src) => {
+        const image = new Image();
+        image.src = src;
+        images.push(image);
+      });
+
+      function resize() {
+        const ratio = Math.min(window.devicePixelRatio || 1, window.innerWidth <= 768 ? 1.5 : 2);
+        canvas.width = Math.floor(window.innerWidth * ratio);
+        canvas.height = Math.floor(window.innerHeight * ratio);
+        canvas.style.width = `${window.innerWidth}px`;
+        canvas.style.height = `${window.innerHeight}px`;
+        ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+      }
+
+      function positionFromEvent(event) {
+        const touch = event.touches?.[0] || event.changedTouches?.[0];
+        return {
+          x: touch ? touch.clientX : event.clientX,
+          y: touch ? touch.clientY : event.clientY,
+        };
+      }
+
+      function drawImageCover(image, x, y, width, height) {
+        const imageRatio = image.naturalWidth / image.naturalHeight;
+        const targetRatio = width / height;
+        let sx = 0;
+        let sy = 0;
+        let sw = image.naturalWidth;
+        let sh = image.naturalHeight;
+
+        if (imageRatio > targetRatio) {
+          sw = image.naturalHeight * targetRatio;
+          sx = (image.naturalWidth - sw) / 2;
+        } else {
+          sh = image.naturalWidth / targetRatio;
+          sy = (image.naturalHeight - sh) / 2;
+        }
+
+        ctx.drawImage(image, sx, sy, sw, sh, x, y, width, height);
+      }
+
+      function spawn(x, y, burst = false) {
+        const ready = images.filter((image) => image.complete && image.naturalWidth > 0);
+        if (!ready.length) return;
+
+        const image = ready[cursorIndex % ready.length];
+        cursorIndex += 1;
+        const scatter = burst ? 86 : 34;
+        const finalX = x + (Math.random() - 0.5) * scatter;
+        const finalY = y + (Math.random() - 0.5) * scatter;
+        const size = Math.max(92, Math.min(window.innerWidth, window.innerHeight) * 0.15);
+
+        active.push({
+          image,
+          x: finalX,
+          y: finalY,
+          birth: simTime,
+          width: size,
+          height: size,
+          rotation: (Math.random() - 0.5) * 0.18,
+        });
+
+        if (active.length > maxActiveImages) {
+          active.splice(0, active.length - maxActiveImages);
+        }
+      }
+
+      function handleMove(event) {
+        event.preventDefault();
+        const pos = positionFromEvent(event);
+        pointer.x = pos.x;
+        pointer.y = pos.y;
+
+        if (!lastPoint) {
+          lastPoint = { x: pointer.x, y: pointer.y };
+          spawn(pointer.x, pointer.y);
+          return;
+        }
+
+        const distance = Math.hypot(pointer.x - lastPoint.x, pointer.y - lastPoint.y);
+        const step = 72;
+
+        if (distance >= step) {
+          const steps = Math.floor(distance / step);
+          for (let i = 1; i <= steps; i += 1) {
+            const t = i / steps;
+            spawn(lastPoint.x + (pointer.x - lastPoint.x) * t, lastPoint.y + (pointer.y - lastPoint.y) * t);
+          }
+          lastPoint = { x: pointer.x, y: pointer.y };
+        }
+      }
+
+      function burst(event) {
+        const pos = positionFromEvent(event);
+        for (let i = 0; i < 3; i += 1) spawn(pos.x, pos.y, true);
+      }
+
+      function frame(time) {
+        const delta = time - lastTime;
+        lastTime = time;
+        simTime += delta;
+        ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+
+        for (let i = active.length - 1; i >= 0; i -= 1) {
+          const item = active[i];
+          const age = simTime - item.birth;
+          const lifespan = 3400;
+          if (age > lifespan) {
+            active.splice(i, 1);
+            continue;
+          }
+
+          const p = age / lifespan;
+          const bloom = p < 0.42 ? 1 - Math.pow(1 - p / 0.42, 3) : 1;
+          const fade = p < 0.42 ? bloom : 1 - Math.pow((p - 0.42) / 0.58, 1.2);
+          const scale = p < 0.42 ? 0.74 + bloom * 0.26 : 1 + p * 0.04;
+          const width = item.width * scale;
+          const height = item.height * scale;
+
+          ctx.save();
+          ctx.translate(item.x, item.y);
+          ctx.rotate(item.rotation);
+          ctx.globalAlpha = Math.max(0, fade);
+          drawImageCover(item.image, -width / 2, -height / 2, width, height);
+          ctx.restore();
+        }
+
+        requestAnimationFrame(frame);
+      }
+
+      window.addEventListener("resize", resize);
+      canvas.addEventListener("mousemove", handleMove);
+      canvas.addEventListener("touchmove", handleMove, { passive: false });
+      canvas.addEventListener("mousedown", burst);
+      canvas.addEventListener("touchstart", burst, { passive: true });
+      canvas.addEventListener("mouseleave", () => {
+        lastPoint = null;
+      });
+      canvas.addEventListener("touchend", () => {
+        lastPoint = null;
+      });
+
+      resize();
+      requestAnimationFrame(frame);
+    </script>
+  </body>
+</html>
